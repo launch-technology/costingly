@@ -3,8 +3,9 @@
  *
  * The window suites run the app from this folder, with this folder's
  * node_modules and the Node that is on the PATH. An installed copy has
- * neither. This packages the app exactly as the installer does, moves the
- * result OUT of the repository, takes Node off the PATH, and drives it:
+ * neither. This takes the app as build:installer packaged it (the folder the
+ * installer is made from, build/installer/win-unpacked), moves a copy OUT of
+ * the repository, takes Node off the PATH, and drives it:
  *
  *   1. On a machine with nothing set up it opens on the welcome screen, and
  *      creates nothing
@@ -14,10 +15,14 @@
  *   5. Quitting stops the database
  *
  * It does not run the installer — that changes the machine. It checks what
- * the installer installs.
+ * the installer installs. And it does not package: a check checks, the build
+ * builds. `npm run check:packaged` runs build:installer first and then this,
+ * which is also the order the release workflow runs them in, so the folder
+ * checked is the one the shipped installer was made from.
  *
- * Not part of `npm test`: packaging takes minutes and copies half a gigabyte.
- * Run it when the packaging, the dependencies, or the Electron version change.
+ * Not part of `npm test`: the build takes minutes and this copies half a
+ * gigabyte. Run it when the packaging, the dependencies, or the Electron
+ * version change.
  *
  * Uses a throwaway profile under the temp folder and removes everything it
  * made. Windows-only, like the app.
@@ -29,7 +34,6 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
-import { Arch, build, Platform } from "electron-builder";
 import type { ElectronApplication, Page } from "playwright";
 
 import {
@@ -42,7 +46,7 @@ import {
   skipUnlessWindows,
   until,
 } from "../tests/desktop-harness.mjs";
-import { EXECUTABLE, EXTENSION_FILE, EXTENSION_RESOURCE_DIR, installerConfig, UNPACKED, writeIcon } from "./installer-config.mjs";
+import { EXECUTABLE, EXTENSION_FILE, EXTENSION_RESOURCE_DIR, UNPACKED } from "./installer-config.mjs";
 
 skipUnlessWindows();
 
@@ -58,17 +62,15 @@ const checks = createChecks(15);
 const { eq, ok } = checks;
 
 // ---------------------------------------------------------------------------
-// Package, and move the result out of the repository
+// Take the packaged app, and move a copy out of the repository
 // ---------------------------------------------------------------------------
 
-await writeIcon();
-await build({
-  // The same packaging as the installer, stopping before the installer is made.
-  targets: Platform.WINDOWS.createTarget(["dir"], Arch.x64),
-  config: installerConfig(),
-  publish: "never",
-});
-ok(existsSync(join(UNPACKED, EXECUTABLE)), "the app packaged");
+if (!existsSync(join(UNPACKED, EXECUTABLE))) {
+  console.error(`${join(UNPACKED, EXECUTABLE)} is not there. Run npm run build:installer first: this checks what that built.`);
+  await rm(WORK, { recursive: true, force: true });
+  process.exit(1);
+}
+ok(true, `the packaged app is at ${UNPACKED}`);
 
 // The Claude Desktop extension travels with the app, at the app's version, and
 // is the only thing in its folder: anything else there would be shown to the
