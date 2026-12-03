@@ -54,7 +54,7 @@ async function throwsWith(fn: () => unknown, fragment: string, what: string): Pr
 
 const dir = await mkdtemp(join(tmpdir(), "costingly-config-"));
 process.env["COSTINGLY_HOME"] = dir;
-for (const k of ["PLAID_CLIENT_ID", "PLAID_SECRET", "ENCRYPTION_KEY", "PLAID_ENV"]) {
+for (const k of ["PLAID_CLIENT_ID", "PLAID_SECRET", "ENCRYPTION_KEY"]) {
   delete process.env[k];
 }
 
@@ -62,18 +62,22 @@ const SAMPLE = {
   plaidClientId: "client-abc",
   plaidSecret: "secret-xyz",
   encryptionKey: Buffer.alloc(32, 7).toString("base64"),
-  plaidEnv: "production" as const,
 };
 
 // --- nothing set up --------------------------------------------------------
 eq(cfg.readConfigFile(), {}, "a missing config file reads as empty, not an error");
-await throwsWith(() => cfg.getSecret("plaidSecret"), "costingly init",
-  "a missing secret points at the fix");
+await throwsWith(() => cfg.getSecret("plaidSecret"), "Finish Costingly's setup",
+  "a missing secret points at the fix — the app's setup, not a command");
 await throwsWith(() => cfg.getSecret("plaidSecret"), displayPath(dir),
   "and names the profile it checked");
 
-// Defaults still resolve with no file at all — help and doctor must work.
-eq(cfg.get("plaidEnv"), "production", "plaidEnv defaults to production");
+// Nothing has a default: with no file and no environment, every setting is
+// missing, and describing them must still work — status has to run then.
+eq(
+  cfg.describeConfig().map((value) => value.source),
+  ["missing", "missing", "missing"],
+  "with nothing set, every setting reports missing — there are no defaults",
+);
 
 // --- writing ---------------------------------------------------------------
 await cfg.writeConfig(SAMPLE);
@@ -86,18 +90,12 @@ eq(cfg.getSecret("plaidSecret"), "secret-xyz", "getSecret() reads a secret");
 const leftovers = (await readdir(dir)).filter((f) => f.includes(".tmp"));
 eq(leftovers, [], "the atomic write leaves no temp file");
 
-// --- precedence: environment beats the file --------------------------------
+// --- the file is the only source ---------------------------------------------
+// There used to be an environment layer above it, for the old extension's
+// install form. It is gone: a value in the environment changes nothing.
 process.env["PLAID_SECRET"] = "from-the-environment";
-eq(cfg.getSecret("plaidSecret"), "from-the-environment", "environment overrides the file");
-eq(cfg.describeConfig().find((v) => v.key === "plaidSecret")?.source, "environment",
-   "and the source is reported as the environment");
-delete process.env["PLAID_SECRET"];
-eq(cfg.getSecret("plaidSecret"), "secret-xyz", "the file wins again once it is unset");
-
-// A blank environment variable must not shadow a real stored value.
-process.env["PLAID_SECRET"] = "   ";
-eq(cfg.getSecret("plaidSecret"), "secret-xyz", "a blank env var is ignored, not treated as empty");
-delete process.env["PLAID_SECRET"];
+eq(cfg.getSecret("plaidSecret"), "secret-xyz", "A VALUE IN THE ENVIRONMENT IS IGNORED — the file is the only source");
+eq(cfg.describeConfig().find((v) => v.key === "plaidSecret")?.source, "config file", "and the source is the file");
 
 // --- rewriting preserves everything else -----------------------------------
 // `init` re-runs through writeConfig, so a rewrite must not disturb the key.
@@ -119,10 +117,19 @@ store.update({ ports: { link: 4100, bad: -1 } as Record<string, number> });
 eq(store.readPorts(), { link: 4100 }, "an out-of-range stored port is ignored, not fatal");
 if (posixModes) eq((await stat(configPath())).mode & 0o777, 0o600, "still 0600 after a rewrite");
 
-// --- validation ------------------------------------------------------------
-
-process.env["PLAID_ENV"] = "development";
-await throwsWith(() => cfg.get("plaidEnv"), "sandbox", "a retired plaidEnv is rejected by name");
+// --- there is no Plaid environment setting -----------------------------------
+//
+// There used to be: PLAID_ENV in the environment and plaidEnv in the file, and
+// either could point an install at Plaid's sandbox. Both are gone. Neither a
+// stray variable nor a key left in an old config file may bring it back.
+process.env["PLAID_ENV"] = "sandbox";
+eq(
+  cfg.describeConfig().map((value) => value.key),
+  ["plaidClientId", "plaidSecret", "encryptionKey"],
+  "the settings are the two keys and the encryption key — no environment among them",
+);
+const { plaid: productionPlaid } = await import("../src/domain/data/default-plaid.js");
+eq(productionPlaid.server, "production", "THE PRODUCT'S PLAID CLIENT IS PRODUCTION, WHATEVER PLAID_ENV SAYS");
 delete process.env["PLAID_ENV"];
 
 // --- secrets are never rendered --------------------------------------------
@@ -156,40 +163,23 @@ eq(cfg.readConfigFile(), {}, "a different profile sees a different (empty) confi
 eq(cfg.readConfigFile().plaidClientId, undefined, "PROFILES ARE FULLY ISOLATED");
 
 // ---------------------------------------------------------------------------
-// Unfilled ${user_config.*} placeholders
+// Nothing saved, something in the environment: still missing
 // ---------------------------------------------------------------------------
-// Claude Desktop substitutes extension settings into the environment, and when a
-// field is left blank it passes the LITERAL placeholder rather than an empty
-// string. Taken from a running install:
-//
-//     PLAID_CLIENT_ID=${user_config.plaid_client_id}
-//
-// Non-empty, so it reads as configured, and the first symptom is Plaid rejecting
-// it several steps later with a message about formatting. Absent is the truth.
+// The case the old extension relied on, now the case that must NOT work: with
+// no file, keys in the environment do not make costingly configured.
 
-const phDir = await mkdtemp(join(tmpdir(), "costingly-ph-"));
-process.env["COSTINGLY_HOME"] = phDir;
-for (const name of ["PLAID_CLIENT_ID", "PLAID_SECRET", "ENCRYPTION_KEY", "PLAID_ENV"]) {
-  delete process.env[name];
-}
+const envDir = await mkdtemp(join(tmpdir(), "costingly-env-"));
+process.env["COSTINGLY_HOME"] = envDir;
+process.env["PLAID_CLIENT_ID"] = "client-from-the-environment";
+process.env["PLAID_SECRET"] = "secret-from-the-environment";
 
-process.env["PLAID_CLIENT_ID"] = "${user_config.plaid_client_id}";
-process.env["PLAID_SECRET"] = "${user_config.plaid_secret}";
-
-eq(cfg.getSecretIfSet("plaidSecret"), undefined,
-   "AN UNFILLED ${user_config.*} PLACEHOLDER IS TREATED AS ABSENT");
-await throwsWith(() => cfg.get("plaidClientId"), "PLAID_CLIENT_ID is not set",
-   "and a public value reports itself missing rather than returning the token");
-
-// The narrowness matters: a real value that merely contains a brace is fine.
-process.env["PLAID_CLIENT_ID"] = "abc${def";
-eq(cfg.get("plaidClientId"), "abc${def", "a value that is not entirely a placeholder is kept");
-
-process.env["PLAID_SECRET"] = "  ${user_config.plaid_secret}  ";
-eq(cfg.getSecretIfSet("plaidSecret"), undefined, "surrounding whitespace does not hide it");
+eq(cfg.getSecretIfSet("plaidSecret"), undefined, "NO FILE AND A SECRET IN THE ENVIRONMENT: still absent");
+await throwsWith(() => cfg.get("plaidClientId"), "plaidClientId is not set",
+   "and a public value reports itself missing, naming the setting");
+eq(cfg.describeConfig().map((v) => v.source), ["missing", "missing", "missing"], "every setting is missing");
 
 for (const name of ["PLAID_CLIENT_ID", "PLAID_SECRET"]) delete process.env[name];
-await rm(phDir, { recursive: true, force: true });
+await rm(envDir, { recursive: true, force: true });
 
 // ---------------------------------------------------------------------------
 // updateConfigSync, and the encryption key creating itself
@@ -200,7 +190,7 @@ await rm(phDir, { recursive: true, force: true });
 
 const keyDir = await mkdtemp(join(tmpdir(), "costingly-key-"));
 process.env["COSTINGLY_HOME"] = keyDir;
-for (const name of ["PLAID_CLIENT_ID", "PLAID_SECRET", "ENCRYPTION_KEY", "PLAID_ENV"]) {
+for (const name of ["PLAID_CLIENT_ID", "PLAID_SECRET", "ENCRYPTION_KEY"]) {
   delete process.env[name];
 }
 
@@ -232,12 +222,13 @@ if (posixModes) eq(keyMode.mode & 0o777, 0o600, "the file written by updateConfi
 // An environment value is a per-invocation override, not state. Persisting one
 // would silently turn a temporary setting into a permanent one.
 process.env["PLAID_SECRET"] = "from-the-environment";
+// A key left behind by an older version, which had a Plaid environment setting.
 store.update({ plaidEnv: "sandbox" });
 const afterEnv = JSON.parse(await readFile(configPath(), "utf8")) as Record<string, string>;
 eq(afterEnv["plaidEnv"], "sandbox", "updateConfigSync writes what it was given");
+eq(productionPlaid.server, "production", "…AND A LEFTOVER plaidEnv KEY IN THE FILE CHANGES NOTHING");
 eq(afterEnv["plaidSecret"], undefined,
    "AND NEVER PERSISTS A VALUE THAT CAME FROM THE ENVIRONMENT");
-delete process.env["PLAID_SECRET"];
 
 await rm(keyDir, { recursive: true, force: true });
 

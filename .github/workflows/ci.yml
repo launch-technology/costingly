@@ -107,11 +107,14 @@ jobs:
           matrix.os == 'ubuntu-latest' &&
           (github.event_name == 'push' ||
            github.event.pull_request.head.repo.full_name == github.repository)
+        # Test-only variable names. The product reads its keys from
+        # PLAID_CLIENT_ID / PLAID_SECRET; the sandbox keys are deliberately not
+        # passed under those, so nothing but the test setup can pick them up.
         env:
-          PLAID_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
-          PLAID_SECRET: ${{ secrets.PLAID_SECRET }}
+          PLAID_SANDBOX_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
+          PLAID_SANDBOX_SECRET: ${{ secrets.PLAID_SECRET }}
         run: |
-          if [ -z "${PLAID_CLIENT_ID}" ]; then
+          if [ -z "${PLAID_SANDBOX_CLIENT_ID}" ]; then
             echo "::warning::No Plaid sandbox credentials here — e2e and init-flow will SKIP."
             exit 0
           fi
@@ -131,7 +134,7 @@ jobs:
     name: bundle (win32-x64)
     needs: guard
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -142,17 +145,23 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci
-      - run: npm run build:bundle
 
-      # The bundle carries exactly ONE PostgreSQL build, chosen by the host it
-      # was built on. Assert it is the intended one: this is the check that will
-      # catch a mislabelled asset the day the macOS legs are added and
-      # macos-latest turns out to be arm64.
-      - name: bundle carries exactly the expected PostgreSQL build
+      # The whole release build, so a packaging break fails the pull request
+      # that causes it and not release day: the extension, the app, and the
+      # Windows installer around them (release.yml runs the same command). Only
+      # the extension is uploaded below; the installer is 150 MB per push and a
+      # reviewer has nothing to do with it that the release's own copy does not
+      # give them.
+      - run: npm run build:installer
+
+      # The extension is one bundled program file plus the manifest and the
+      # licences. build:bundle already fails if it grew a database engine or
+      # passed 2 MB; this is the same fact, printed where a reviewer sees it.
+      - name: bundle is small
         run: |
-          found=$(ls build/staging/node_modules/@embedded-postgres)
-          echo "embedded-postgres in bundle: ${found}"
-          test "${found}" = "windows-x64"
+          size=$(stat -c %s build/costingly-*.mcpb)
+          echo "extension size: ${size} bytes"
+          test "${size}" -lt 2097152
 
       # Name the download after what it is and where it came from.
       #

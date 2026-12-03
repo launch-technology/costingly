@@ -106,7 +106,11 @@ function importsIn(text: string): string[] {
   // Covers `from "x"`, `import "x"` and dynamic `import("x")`. Deliberately
   // ignores whether the import is type-only: a type-only import still names a
   // dependency, and a layer that may not know a module may not know its types.
-  const pattern = /(?:from|import)\s*\(?\s*["']([^"']+)["']/g;
+  //
+  // The lookbehind keeps the keyword a keyword. Without it, any string that
+  // merely ends in "from" — an element id like "filter-from", followed by
+  // another quoted attribute — reads as an import of whatever comes next.
+  const pattern = /(?<![\w$.\-"'])(?:from|import)\s*\(?\s*["']([^"']+)["']/g;
   for (const match of text.matchAll(pattern)) {
     const specifier = match[1];
     if (specifier !== undefined) found.push(specifier);
@@ -122,7 +126,8 @@ async function collect(dir: string): Promise<SourceFile[]> {
       files.push(...(await collect(full)));
       continue;
     }
-    if (!entry.name.endsWith(".ts")) continue;
+    // .tsx is the desktop renderer; .cts is its CommonJS preload script.
+    if (!/\.(ts|tsx|cts)$/.test(entry.name)) continue;
 
     const path = relative(SRC, full).split("\\").join("/");
     const text = await readFile(full, "utf8");
@@ -193,6 +198,33 @@ for (const file of files) {
 }
 none(crossApp, "no interface imports another interface");
 
+// --- the Claude Desktop extension is a relay, and carries nothing else -------
+//
+// It connects Claude Desktop to the app's endpoint and holds no database, no
+// Plaid client and no tool of the app's. The epic's decision is that it imports
+// nothing from the desktop app (covered above) and nothing from the domain:
+// everything it shares with the app — the folder beside the profile, the
+// connection file — is the platform's. A domain import here would drag the
+// database and Plaid into a bundle that is meant to be a few hundred kilobytes.
+const EXTENSION = "apps/mcpb/";
+none(
+  files
+    .filter((f) => f.path.startsWith(EXTENSION))
+    .filter((f) => f.imports.some((specifier) => {
+      const target = targetOf(f, specifier);
+      return target !== null && layerOf(target) === "domain";
+    }))
+    .map((f) => f.path),
+  "the extension imports no domain code",
+);
+none(
+  files
+    .filter((f) => f.path.startsWith(EXTENSION))
+    .filter((f) => f.imports.some((specifier) => /^(express|pg|plaid|electron)(\/|$)/.test(specifier)))
+    .map((f) => f.path),
+  "the extension carries no web server, database, Plaid or Electron package",
+);
+
 // --- one interface's UX stays in that interface -----------------------------
 //
 // The question is not "does this present something" but "to WHOSE interface".
@@ -210,6 +242,164 @@ none(
     .filter((f) => f.imports.some((i) => UI_PACKAGES.includes(i)))
     .map((f) => f.path),
   `no ${UI_PACKAGES.join(" / ")} outside the app layer`,
+);
+
+// --- the desktop app's packages stay in the desktop app ---------------------
+//
+// electron and react render a window; playwright drives one. None of them mean
+// anything to a terminal or a model, so they live under apps/desktop/ and
+// nowhere else — including nowhere else under apps/.
+const DESKTOP_HOME = "apps/desktop/";
+const DESKTOP_PACKAGES = ["electron", "react", "react-dom", "playwright"];
+const isDesktopPackage = (specifier: string): boolean =>
+  DESKTOP_PACKAGES.some((p) => specifier === p || specifier.startsWith(`${p}/`));
+none(
+  files
+    .filter((f) => !f.path.startsWith(DESKTOP_HOME))
+    .filter((f) => f.imports.some(isDesktopPackage))
+    .map((f) => f.path),
+  `only ${DESKTOP_HOME} imports ${DESKTOP_PACKAGES.join(" / ")}`,
+);
+
+// --- one way to log ----------------------------------------------------------
+//
+// platform/runtime/log.ts is how anything below a terminal writes a
+// diagnostic: stderr until an application gives it a file, then the file. A
+// console call anywhere else is a line that never reaches the desktop app's
+// log, and under the MCP server a stray console.log corrupts the protocol
+// channel. The CLI is the one interface whose screen IS the console, and it
+// is being retired; it keeps its own.
+const LOG_MODULE = "platform/runtime/log.ts";
+const CONSOLE_FREE = ["domain/", "platform/", "apps/mcpb/", "apps/desktop/main/", "apps/desktop/bridge/"];
+none(
+  files
+    .filter((f) => f.path !== LOG_MODULE && CONSOLE_FREE.some((prefix) => f.path.startsWith(prefix)))
+    .filter((f) => /\bconsole\.(log|error|warn|info|debug|trace)\s*\(/.test(f.text))
+    .map((f) => f.path),
+  "nothing outside the CLI and the log module calls console",
+);
+
+// --- the renderer is browser code -------------------------------------------
+//
+// It runs sandboxed in Chromium with no node and no domain, and reaches the
+// main process only through the preload bridge. An import of `node:` or of the
+// domain from here compiles under tsc and fails in the window at runtime, so
+// the rule lives where it fails fast. The one shared file is the contract,
+// which has no imports of its own.
+const RENDERER = "apps/desktop/renderer/";
+const RENDERER_SHARED = "apps/desktop/bridge/contract.ts";
+const rendererLeaks: string[] = [];
+for (const file of files.filter((f) => f.path.startsWith(RENDERER))) {
+  for (const specifier of file.imports) {
+    if (specifier === "react" || specifier.startsWith("react/")) continue;
+    if (specifier === "react-dom" || specifier.startsWith("react-dom/")) continue;
+    const target = targetOf(file, specifier);
+    if (target !== null && (target.startsWith(RENDERER) || target === RENDERER_SHARED)) continue;
+    rendererLeaks.push(`${file.path} -> ${specifier}`);
+  }
+}
+none(rendererLeaks, "the renderer imports only react, its own files and the contract");
+
+// --- the app's windows show only the app ------------------------------------
+//
+// Linking a bank happens in the user's own browser, by decision: a bank login
+// inside an app window was built, and some banks' fraud screening refused it
+// without saying so. So no window of the app loads anybody else's page — not
+// Plaid's form, not a bank's site — and the one bridge is handed only to our
+// own bundled code. A `loadURL`, or Plaid's address, appearing under
+// apps/desktop/ is that decision being undone by accident.
+none(
+  files
+    .filter((f) => f.path.startsWith(DESKTOP_HOME))
+    .filter((f) => /\.loadURL\(|cdn\.plaid\.com/.test(f.text))
+    .map((f) => f.path),
+  "no desktop window loads a remote page; bank logins happen in the user's browser",
+);
+
+// --- the desktop main process: layers behind the window ---------------------
+//
+//   features/      one folder per thing the app does. Inside it, the role is
+//                  the file's suffix: x.controller.ts answers the window's
+//                  calls, x.service.ts is what the app does, x.presenter.ts
+//                  words a domain report for a screen, and x.adapter.ts fits
+//                  the real domain to what the service asks for.
+//   mcp/           the model's front door, a peer of features/: the tools a
+//                  local MCP client may call, their presenters, and the handler
+//                  that speaks MCP over HTTP; mcp.adapter.ts is its one adapter
+//   routes/        every URL the app serves, one file per URL with the path
+//                  mirrored on disk; link.adapter.ts is its one adapter
+//   shared/        what more than one feature uses; same suffixes
+//   shell/         the edges: window, tray, the IPC router, the local web server
+//
+// Five properties keep that layout meaning something.
+const DESKTOP_MAIN = "apps/desktop/main/";
+const BEHIND_THE_SHELL = ["features/", "mcp/", "routes/", "shared/"].map((folder) => `${DESKTOP_MAIN}${folder}`);
+const behindTheShell = files.filter((f) => BEHIND_THE_SHELL.some((p) => f.path.startsWith(p)));
+
+// Electron stays at the edges: the shell and the composition root. Everything
+// else is handed what it needs, which is what lets the suite exercise it in
+// plain node with no window.
+none(
+  behindTheShell.filter((f) => f.imports.some((i) => i === "electron" || i.startsWith("electron/"))).map((f) => f.path),
+  "desktop features and shared code never import electron",
+);
+
+// The window sits ON TOP of the main process, never the other way round.
+none(
+  files
+    .filter((f) => f.path.startsWith(DESKTOP_MAIN) || f.path.startsWith("apps/desktop/bridge/"))
+    .filter((f) => f.imports.some((i) => (targetOf(f, i) ?? "").startsWith(RENDERER)))
+    .map((f) => f.path),
+  "nothing behind the window imports the renderer",
+);
+
+// Controllers, services and presenters are written against interfaces of their
+// own. They may name the domain's TYPES; its code is wired in by the
+// *.adapter.ts files and nowhere else — so what the desktop app depends on
+// underneath is read from those files alone.
+const domainCode: string[] = [];
+for (const file of behindTheShell.filter((f) => !f.path.endsWith(".adapter.ts"))) {
+  for (const match of file.text.matchAll(/^import\s+(?!type\b)[^;]*?from\s+"([^"]+)"/gm)) {
+    const target = targetOf(file, match[1] ?? "");
+    if (target !== null && target.startsWith("domain/")) domainCode.push(`${file.path} -> ${target}`);
+  }
+}
+none(domainCode, "only *.adapter.ts files import domain code; everything else imports its types");
+
+// The shell is Electron's side of the app. A feature that reached into it
+// would be a feature that needs a window to run; instead the composition root
+// hands each one the few Electron-only things it needs as functions.
+none(
+  behindTheShell
+    .filter((f) => f.imports.some((i) => (targetOf(f, i) ?? "").startsWith(`${DESKTOP_MAIN}shell/`)))
+    .map((f) => f.path),
+  "features and shared code never import the shell; the composition root hands them what they need",
+);
+
+// A route file's place spells its URL: routes/api/link/token.route.ts is
+// /api/link/token. So reading a URL says which file answers it, and the table
+// in routes/index.ts cannot quietly disagree with the files.
+const ROUTES = `${DESKTOP_MAIN}routes/`;
+none(
+  files
+    .filter((f) => f.path.startsWith(ROUTES) && f.path.endsWith(".route.ts"))
+    .filter((f) => {
+      const url = `/${f.path.slice(ROUTES.length, -".route.ts".length)}`;
+      return !new RegExp(`path:\\s*"${url}"`).test(f.text);
+    })
+    .map((f) => f.path),
+  "every route file declares the URL its path spells",
+);
+
+// The placeholder icon's drawing is read by the installer build as well as by
+// the app, and the build runs in plain node. One import here — Electron above
+// all — and the installer can no longer be built.
+none(
+  files
+    .filter((f) => f.path === `${DESKTOP_MAIN}shell/placeholder-pixels.ts`)
+    .filter((f) => f.imports.length > 0)
+    .map((f) => f.path),
+  "the placeholder icon's drawing imports nothing, so the installer build can use it",
 );
 
 // --- pg has exactly one home ------------------------------------------------
@@ -281,6 +471,35 @@ none(
   `only ${PLAID_HOME} constructs a Plaid client`,
 );
 
+// --- a Plaid client is handed in, never reached for ---------------------------
+//
+// The product's client is assembled once, in domain/data/default-plaid.ts, and
+// passed by each interface to the services it calls. A domain file importing
+// it would be a service choosing its own Plaid — which is exactly what stops a
+// test handing it a different one.
+const DEFAULT_PLAID = "domain/data/default-plaid.ts";
+none(
+  files
+    .filter((f) => f.layer === "domain" && f.path !== DEFAULT_PLAID)
+    .filter((f) => f.imports.some((i) => targetOf(f, i) === DEFAULT_PLAID))
+    .map((f) => f.path),
+  "no domain code imports the default Plaid client — services are handed one",
+);
+
+// --- nothing in the product can choose Plaid's sandbox ------------------------
+//
+// There used to be a setting for it: PLAID_ENV in the environment, plaidEnv in
+// the config file. It pointed installs at the wrong Plaid, and it is gone. The
+// sandbox now exists only as a client the test suites build for themselves.
+// The one file allowed to spell the word as a value is the client's own type.
+none(
+  files
+    .filter((f) => f.path !== PLAID_HOME)
+    .filter((f) => /["'`]sandbox["'`]/.test(f.text) || /process\.env[^\n]*PLAID_ENV/.test(f.text))
+    .map((f) => f.path),
+  "no product code names Plaid's sandbox as a value, or reads PLAID_ENV",
+);
+
 // --- composition happens in a constructor, not a module setter ---------------
 // Both of these registered a function that lived one import away, and both
 // carried a runtime guard against being called too late. The names are a
@@ -347,10 +566,12 @@ none(
 // src/index.ts declares what costingly exposes if it is ever imported as a
 // library, and the suites use it as a convenient façade. Nothing inside src/
 // should reach for it: a module that imports the barrel imports every layer.
+// An index.js elsewhere — a folder's own table, like routes/index.ts — is not
+// the barrel, so each import is resolved rather than matched by name.
 none(
   files
     .filter((f) => f.layer !== "barrel")
-    .filter((f) => f.imports.some((i) => /(^|\/)index\.js$/.test(i)))
+    .filter((f) => f.imports.some((i) => posix.normalize(posix.join(posix.dirname(f.path), i)) === "index.js"))
     .map((f) => f.path),
   "nothing under src/ imports the barrel",
 );

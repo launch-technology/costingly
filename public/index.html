@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>costingly — connect a bank</title>
+    <title>Costingly — link a bank</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -84,11 +84,10 @@
   </head>
   <body>
     <main>
-      <div class="env" id="env">checking environment…</div>
-      <h1 id="heading">Connect a bank</h1>
+      <h1 id="heading">Link a bank</h1>
       <p class="sub" id="subheading">
-        Credentials are entered inside Plaid's own window and never reach this
-        app. On success the access token is encrypted and stored in Postgres.
+        Your bank username and password are entered in Plaid's own window and
+        never reach Costingly.
       </p>
 
       <button id="connect" disabled>Loading…</button>
@@ -113,7 +112,6 @@
       const connectButton = document.getElementById("connect");
       const statusEl = document.getElementById("status");
       const linkedEl = document.getElementById("linked");
-      const envEl = document.getElementById("env");
 
       function message(text, kind) {
         const div = document.createElement("div");
@@ -136,18 +134,6 @@
         }
         return data;
       }
-
-      fetch("/api/env")
-        .then(function (r) { return r.json(); })
-        .then(function (data) {
-          envEl.textContent = data.env + " environment";
-          if (data.env === "sandbox") {
-            envEl.textContent += " · use user_good / pass_good";
-          }
-        })
-        .catch(function () {
-          envEl.textContent = "unknown environment";
-        });
 
       /*
        * Two modes, decided by the URL.
@@ -173,8 +159,8 @@
 
         try {
           const { link_token } = repairItemId
-            ? await postJson("/api/repair_link_token", { item_id: repairItemId })
-            : await postJson("/api/create_link_token");
+            ? await postJson("/api/link/repair-token", { item_id: repairItemId })
+            : await postJson("/api/link/token");
 
           const handler = Plaid.create({
             token: link_token,
@@ -190,13 +176,13 @@
                */
               if (repairItemId) {
                 try {
-                  const repaired = await postJson("/api/repair_complete", {
+                  const repaired = await postJson("/api/link/repair-complete", {
                     item_id: repairItemId,
                   });
                   message(
                     "Reconnected " +
                       (repaired.institutionName || "the bank") +
-                      ". You can close this page — ask Claude to sync to catch up on " +
+                      ". You can close this page. Sync to catch up on " +
                       "anything missed while it was disconnected.",
                     "ok"
                   );
@@ -209,7 +195,7 @@
               }
 
               try {
-                const item = await postJson("/api/exchange_public_token", {
+                const item = await postJson("/api/link/exchange", {
                   public_token: publicToken,
                 });
 
@@ -225,7 +211,7 @@
                 message(
                   "Linked " +
                     (item.institutionName || "bank") +
-                    ". Connect another, or close this page when you are done.",
+                    ". Link another bank, or close this page and return to Costingly.",
                   "ok"
                 );
               } catch (error) {
@@ -255,7 +241,7 @@
 
       function resetButton() {
         connectButton.disabled = false;
-        connectButton.textContent = repairItemId ? "Reconnect this bank" : "Connect a bank";
+        connectButton.textContent = repairItemId ? "Reconnect this bank" : "Link a bank";
       }
 
       connectButton.addEventListener("click", openLink);

@@ -70,12 +70,18 @@ spend for a period (refunds cancel charges); flip the sign at read time with
 Two ways. On macOS and Linux they share one profile; on Windows they do not —
 see [Where the data lives](#where-the-data-lives).
 
-**The Claude Desktop extension.** Download `costingly-<version>.mcpb` from the
-[releases page](../../releases) and double-click it. Claude Desktop asks for your
-Plaid keys during install. This gives you the MCP server — ask Claude about your
-spending in plain language — and nothing else: no terminal command, and no way
-to uninstall from inside the app yet, so read
-[Uninstalling](#uninstalling) before you commit to it.
+**The Claude Desktop extension.** Install and open the Costingly desktop app
+first (see [Installing the desktop app](#installing-the-desktop-app-windows)).
+The extension comes with it: open the app's **Claude Desktop** screen, press
+*Open folder*, and drag `costingly-<version>.mcpb` into the Claude Desktop
+window, then restart Claude Desktop. If the drop does nothing, open Claude
+Desktop's settings and search them for "extension": the page listing installed
+extensions takes the file. (Its location moves between Claude Desktop
+versions, so no menu path is given here.) The extension asks for nothing: it
+finds the running app by itself and connects Claude Desktop to it, so you can
+ask Claude about your spending in plain language. The same screen then says
+whether Claude Desktop has connected. It needs the app running; with the app
+closed, Claude is told to open it.
 
 **From source**, which additionally gives you the `costingly` command. See below.
 
@@ -332,77 +338,41 @@ makes any surviving stored token undecryptable.
 
 ## Uninstalling
 
-```bash
-costingly uninstall               # remove the Items at Plaid, then delete the profile
-costingly uninstall --local-only  # delete the profile; never contact Plaid
-```
+Uninstall Costingly the way you uninstall any Windows program: **Settings →
+Apps → Installed apps → Costingly → Uninstall.**
 
-Four steps, each gated on the one before:
+Before it does anything, the uninstaller warns you that it will delete
+everything Costingly keeps on this computer and gives you the choice to stop:
 
-1. **Remove each bank at Plaid** (`/item/remove`), so nothing keeps billing
-2. **Stop the database server**
-3. **Prove it stopped** — if anything still answers on the profile's port, it
-   aborts here and deletes nothing
-4. **Delete the profile directory** — config, encryption key, cluster, log
+- **Continue**, and it removes the program, the Start menu entry, the
+  start-at-sign-in setting and the whole data folder
+  (`%LOCALAPPDATA%\costingly`): the database of transactions, the Plaid keys,
+  the encrypted bank tokens, the app's settings and logs. Nothing of
+  Costingly's is left on the machine.
+- **Cancel**, and nothing is touched.
 
-It cannot remove the program itself, and says so when it finishes.
+**Unlink your banks first if you want to stop Plaid billing.** The uninstaller
+cannot reach Plaid: once the keys and tokens are deleted, the bank connections
+can no longer be removed from this machine, and Plaid keeps charging for a
+connected bank until it is removed there or expires unused. Unlinking each bank
+in Costingly, with *Also remove this bank at Plaid* ticked, is the clean way;
+the warning reminds you. Otherwise remove them later at the
+[Plaid dashboard](https://dashboard.plaid.com/).
 
-**Revoking is the default here, unlike `reset`.** Uninstall destroys the access
-tokens *and* the key that decrypts them, and Plaid can neither reissue a token
-nor look one up from an `item_id`. An Item whose token is gone can never be used
-again — only paid for. `--local-only` leaves exactly that behind, which is
-sometimes what you want (re-installing shortly) and is never silent about it.
+Two things the uninstaller is careful about:
 
-### Doing it by hand
+- **If Costingly is running** it asks you to quit from the tray icon and
+  waits, rather than killing it. Quitting stops the database cleanly, so the
+  data folder is never deleted while the database could be using it.
+- **Installing a newer version over the current one is not an uninstall.** It
+  replaces the program and keeps your data and settings.
 
-**Ask Claude first.** The extension provides an `uninstall_costingly` tool that
-does all of this properly, and on Windows it is the only thing that can — a
-terminal resolves a different profile directory and would delete the wrong one,
-or nothing. Say "uninstall costingly"; it reports what would be lost and waits
-for you to agree before deleting anything.
+If anything is left in the data folder afterwards (a file another program was
+holding open), the uninstaller opens the folder so you can delete it by hand.
 
-What follows is for when that is not available — an extension too old to have
-the tool, or one that will not start. The sequence matters:
-
-1. **Quit Claude Desktop.**
-2. **Check the database is really stopped.** It will not be. `pg_ctl` starts the
-   postmaster detached so it survives whichever process launched it — quitting
-   the app does not stop it.
-
-   ```bash
-   # macOS / Linux
-   ps ax | grep '[p]ostgres.*costingly'
-   ```
-   ```powershell
-   # Windows
-   Get-Process postgres -ErrorAction SilentlyContinue
-   ```
-3. **Stop it** — the postmaster is the process with no `--forkchild` argument;
-   the others are its children and will follow it down.
-
-   ```bash
-   kill -INT <pid>                                  # macOS / Linux
-   ```
-   ```powershell
-   & "<extension>\node_modules\@embedded-postgres\windows-x64\native\bin\pg_ctl.exe" kill INT <pid>
-   ```
-
-   Do not force-kill it (`kill -9`, `taskkill /F`): that skips the shutdown that
-   releases shared memory, and does not bring the child processes down with it.
-4. **Delete the profile directory** — the paths under
-   [Where the data lives](#where-the-data-lives). On Windows an extension
-   install is under `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Local\`,
-   **not** `%LOCALAPPDATA%\costingly`. Check both: if you also used the CLI,
-   there are two profiles and only one of them is the extension's.
-5. **Remove the Items at Plaid** yourself, at [my.plaid.com](https://my.plaid.com/)
-   or the [Plaid dashboard](https://dashboard.plaid.com/activity/usage). Nothing
-   revoked them, and they keep billing until you do.
-
-> **Do not skip to step 4.** Deleting the directory under a running server does
-> not fail — on Windows the files unlink while the postmaster holds them open,
-> so it keeps serving a database that no longer exists on disk, and
-> `postmaster.pid` goes with the rest, leaving nothing that can stop it. That is
-> the exact failure `costingly uninstall` refuses to perform.
+The Costingly extension inside Claude Desktop is not removed: Claude Desktop
+offers no way for another program to do that. Remove it from Claude Desktop's
+extensions settings.
 
 ---
 
@@ -666,7 +636,11 @@ Settings resolve in this order, first hit wins:
 2. **Real environment variables** — `PLAID_SECRET=… costingly sync` works, and is
    how CI configures it with no file at all
 3. **`config.json`** in the profile — what `costingly init` writes
-4. **Defaults in source**
+
+The settings are the two Plaid keys and the encryption key, and none has a
+default. There is deliberately **no setting for which Plaid to talk to**:
+costingly talks to Plaid's production servers, and nothing in the environment
+or the config file can point it anywhere else.
 
 There is no file discovery and nothing relative to the current directory: the
 profile is named by `COSTINGLY_HOME` or the platform default, and the config
@@ -697,21 +671,20 @@ npm run setup:sandbox
 
 It asks for your Plaid **sandbox** keys (the Sandbox row at
 [dashboard.plaid.com/developers/keys](https://dashboard.plaid.com/developers/keys)),
-verifies them against the real API, and writes `.dev-sandbox/config.json` —
-git-ignored, mode 0600. `PLAID_CLIENT_ID` / `PLAID_SECRET` in the environment
-skip the prompts, so CI can run it unattended.
+verifies them against Plaid's sandbox, and writes `.dev-sandbox/config.json` —
+git-ignored, mode 0600. `PLAID_SANDBOX_CLIENT_ID` / `PLAID_SANDBOX_SECRET` in
+the environment skip the prompts, so CI can run it unattended. Those names are
+the tests' own: they are not the variables costingly reads its keys from.
 
-That profile has its own cluster and its own throwaway encryption key, so it
-cannot read or write your real transactions. Isolation is by directory, not by a
-rule anyone has to remember.
+That file is a store of test keys and nothing more. **The product cannot use
+the sandbox.** There is no `PLAID_ENV` variable and no config setting: every
+Plaid client the product builds is a production one. A suite that needs the
+sandbox reads the keys from that file, builds its own Plaid client in sandbox
+mode, and passes it to the code under test — the services are handed their
+Plaid client rather than choosing one, which is what makes that possible.
 
-The end-to-end suites skip with instructions until it exists, so a fresh clone
-runs everything else green.
-
-`costingly init` cannot create this profile — it always writes
-`plaidEnv: "production"`, which is what keeps sandbox out of the product.
-
-In sandbox, Plaid Link accepts `user_good` / `pass_good`, and `1234` for MFA.
+The suites that need those keys skip with instructions until the file exists,
+so a fresh clone runs everything else green.
 
 ### Scripts
 
@@ -722,8 +695,55 @@ In sandbox, Plaid Link accepts `user_good` / `pass_good`, and `1234` for MFA.
 | `npm run cli -- <command>` | Run from source via tsx, without rebuilding |
 | `npm test` | Run every suite |
 | `npm test -- <name>` | Run only suites matching `<name>` |
-| `npm run setup:sandbox` | Create the `.dev-sandbox` profile the e2e tests need |
+| `npm run setup:sandbox` | Save the Plaid sandbox keys the e2e tests need, in `.dev-sandbox` |
 | `npm run build:bundle` | Pack `build/costingly-<version>.mcpb` for Claude Desktop |
+| `npm run build:desktop` | Compile, then bundle the desktop app's window into `dist/apps/desktop/` |
+| `npm run desktop` | Build and open the desktop app |
+| `npm run build:installer` | Build the desktop app's Windows installer, with the extension inside it, into `build/installer/` |
+| `npm run check:packaged` | Build the installer, then drive the packaged app it was made from |
+
+The desktop app (`src/apps/desktop`) is in development. `npm run desktop`
+launches it from source.
+
+### Installing the desktop app (Windows)
+
+Download `Costingly-Setup-<version>.exe` from the project's
+[GitHub Releases](https://github.com/launch-technology/costingly/releases)
+page, where each release carries the installer and a `SHA256SUMS` file to
+verify it against. Or build it yourself:
+
+```sh
+npm run build:installer      # writes build/installer/Costingly-Setup-<version>.exe
+```
+
+Run that file. It installs for the current user, asks no questions and needs
+no administrator rights, adds Costingly to the Start menu, and opens it. The
+first build downloads the installer-making tools, so it needs a network
+connection once.
+
+- **Windows will warn about an unknown publisher.** The installer is not
+  signed. Choose *More info*, then *Run anyway*.
+- **The program** goes in `%LOCALAPPDATA%\Programs\costingly`. The Claude
+  Desktop extension is beside it, in `resources\extension\`; the app's Claude
+  Desktop screen opens that folder for you.
+- **Your data** — keys, database, log — is separate, in
+  `%LOCALAPPDATA%\costingly`, and is created by the app's setup, not by the
+  installer.
+- **Installing over an existing copy** replaces the program and leaves the
+  data alone. Quit Costingly from its tray icon first; the installer asks you
+  to if it is running, and waits.
+- **Uninstalling** (Settings → Apps → Installed apps → Costingly) warns you,
+  then removes the program, the Start menu entry and your whole data folder.
+  See [Uninstalling](#uninstalling); unlink your banks first if Plaid billing
+  matters to you.
+
+`npm run check:packaged` is the check to run after changing how the app is
+packaged, its dependencies, or the Electron version: the window suites in
+`npm test` run the app from this folder, and an installed copy has neither
+this folder's `node_modules` nor Node on the PATH. It builds the installer,
+then drives the packaged app that installer was made from; the release
+workflow runs the same two steps before it publishes anything. It takes a few
+minutes and is not part of `npm test`.
 
 `npm link` points the global `costingly` at `dist/`, which does not rebuild
 itself — so after editing source, run `npm run build` before the command

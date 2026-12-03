@@ -23,17 +23,13 @@ import { basename, dirname, join } from "node:path";
 const HOME = "/tmp/costingly-uninstall";
 process.env["COSTINGLY_HOME"] = HOME;
 
-// Present so nothing falls back to a real profile's credentials. Never used:
-// every path exercised below is --local-only.
-process.env["PLAID_CLIENT_ID"] = "client-id-for-uninstall-suite";
-process.env["PLAID_SECRET"] = "secret-for-uninstall-suite";
-
 const { db, closeDb, server } = await import("../src/index.js");
 const { install } = await import("../src/domain/services/install.service.js");
 const { removeProfile, projectParentOf } = await import("../src/platform/profile.js");
 const { resolvePlatform } = await import("../src/platform/platform-config.js");
 const { platform: costinglyPlatform } = await import("../src/domain/project.js");
 const { uninstall } = await import("../src/domain/services/uninstall.service.js");
+const { plaid } = await import("../src/domain/data/default-plaid.js");
 
 const out: string[] = [];
 let fail = 0;
@@ -255,7 +251,7 @@ ok(await exists(server.dataDir()), "with a cluster in it");
 eq(await server.status(), "running", "and a running server");
 
 // --local-only: no Plaid, no credentials, no network.
-const result = await uninstall({ revoke: false });
+const result = await uninstall(plaid, { revoke: false });
 
 eq(result.outcomes, [], "--local-only revokes nothing");
 eq(result.revokeError, undefined, "and reports no revoke failure, because none was attempted");

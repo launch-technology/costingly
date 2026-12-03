@@ -15,10 +15,10 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync } from "n
 import { Products, CountryCode } from "plaid";
 
 
-// Credentials come from the sandbox PROFILE, never the user's own. Sandbox is
-// not a mode of the product — it is a separate profile with its own config,
-// its own cluster and its own encryption key, so it is structurally incapable
-// of touching real data.
+// Credentials come from the sandbox keys file, never the user's own. Sandbox is
+// not a mode of the product — the product has no way to reach it. This suite
+// builds its OWN Plaid client in sandbox mode from those keys and hands it to
+// the code under test, which neither knows nor cares which Plaid it was given.
 const SANDBOX_CONFIG = `${P}/.dev-sandbox/config.json`;
 if (!existsSync(SANDBOX_CONFIG)) {
   console.log("");
@@ -33,9 +33,6 @@ if (!existsSync(SANDBOX_CONFIG)) {
   process.exit(0);
 }
 const sandboxConfig = JSON.parse(readFileSync(SANDBOX_CONFIG, "utf8"));
-if (sandboxConfig.plaidEnv !== "sandbox") {
-  throw new Error(`.dev-sandbox must set plaidEnv "sandbox", got ${sandboxConfig.plaidEnv}`);
-}
 
 // Run against a throwaway COPY of that profile, so a failed run never leaves
 // the checked-in sandbox profile in a strange state.
@@ -51,9 +48,11 @@ chmodSync(`${HOME}/config.json`, 0o600);
 
 const { db, closeDb } = await import("../src/domain/data/default-database.js");
 const { install } = await import("../src/domain/services/install.service.js");
-const { getPlaidClient } = await import("../src/domain/data/plaid.client.js");
+const { PlaidClient } = await import("../src/domain/data/plaid.client.js");
 const { exchangePublicToken } = await import("../src/domain/services/banks/link.service.js");
 const { syncAllItems } = await import("../src/domain/services/banks/sync.service.js");
+const { markItemRepaired } = await import("../src/domain/services/banks/relink.service.js");
+const { unlinkBank } = await import("../src/domain/services/banks/unlink.service.js");
 const { listAllItems } = await import("../src/domain/data/repositories/items.repository.js");
 const { server } = await import("../src/domain/project.js");
 const { readFile, rm } = await import("node:fs/promises");
@@ -117,15 +116,16 @@ eq(t.rows.map(r => r.table_name), ["accounts", "items", "schema_migrations", "tr
    "ensureReady() created the cluster, the database and every table");
 
 // real sandbox link, no browser
-const plaid = getPlaidClient();
-const sandbox = await plaid.sandboxPublicTokenCreate({
+// The one place this suite says "sandbox": a client it constructs and injects.
+const plaid = PlaidClient.withKeys(sandboxConfig.plaidClientId, sandboxConfig.plaidSecret, "sandbox");
+const sandbox = await plaid.api.sandboxPublicTokenCreate({
   institution_id: "ins_109508",
   initial_products: [Products.Transactions],
   options: { transactions: { days_requested: 365 } },
 });
 ok(typeof sandbox.data.public_token === "string", "Plaid sandbox issued a public_token");
 
-const linked = await exchangePublicToken(sandbox.data.public_token);
+const linked = await exchangePublicToken(plaid, sandbox.data.public_token);
 ok(linked.itemId.length > 0, "exchangePublicToken stored an Item");
 ok(linked.accountCount > 0, `accounts stored (${linked.accountCount})`);
 out.push(`  --    institution: ${linked.institutionName}`);
@@ -142,19 +142,24 @@ ok(items[0]!.accessToken?.startsWith("access-") === true, "token decrypts back o
 // sync #1 — the backfill. Plaid pulls sandbox history asynchronously, so the
 // first call can legitimately return NOT_READY with nothing; retry like a user
 // would. This exercises the documented "run it again shortly" path.
-let run1 = await syncAllItems();
+let run1 = await syncAllItems(plaid);
 ok(run1.ok, `sync 1 succeeded${run1.ok ? "" : ": " + run1.results[0]?.error}`);
 out.push(`  --    sync 1: +${run1.added} added, status=${run1.results[0]?.updateStatus}`);
 // Wait for the sandbox to SETTLE, not merely to produce a row. Plaid delivers
 // the historical pull in instalments, so "some rows arrived" can still be
 // followed by hundreds more — and the idempotence check below would then
 // measure Plaid still working rather than this code re-applying a batch.
-// Settled means: rows exist AND the last sync found nothing new.
-for (let attempt = 0; attempt < 12; attempt++) {
+// Settled means: rows exist AND TWO syncs in a row found nothing new. One
+// quiet sync is not enough — the sandbox has been seen to report
+// HISTORICAL_UPDATE_COMPLETE with nothing new and then deliver 176 more rows
+// to the very next call.
+let quiet = 0;
+for (let attempt = 0; attempt < 16 && quiet < 2; attempt++) {
   const c = await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM transactions`);
-  if (Number(c.rows[0]!.c) > 0 && run1.added === 0 && run1.modified === 0) break;
+  quiet = Number(c.rows[0]!.c) > 0 && run1.added === 0 && run1.modified === 0 ? quiet + 1 : 0;
+  if (quiet >= 2) break;
   await new Promise((r) => setTimeout(r, 2500));
-  run1 = await syncAllItems();
+  run1 = await syncAllItems(plaid);
   out.push(`  --    retry ${attempt + 1}: +${run1.added} added, status=${run1.results[0]?.updateStatus}`);
 }
 const c1 = await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM transactions`);
@@ -179,7 +184,7 @@ ok(r["created_at"] instanceof Date, "TIMESTAMPTZ is a Date");
 // sync #2 — idempotency, the core promise
 const before = await db.query<{ c: string; s: string }>(
   `SELECT COUNT(*)::text AS c, COALESCE(SUM(amount),0)::text AS s FROM transactions`);
-const run2 = await syncAllItems();
+const run2 = await syncAllItems(plaid);
 const after = await db.query<{ c: string; s: string }>(
   `SELECT COUNT(*)::text AS c, COALESCE(SUM(amount),0)::text AS s FROM transactions`);
 eq([run2.added, run2.modified, run2.removed], [0, 0, 0], "sync 2 reports no changes");
@@ -188,6 +193,37 @@ eq(after.rows[0]!.s, before.rows[0]!.s, "sum unchanged");
 ok(items[0]!.cursor === null, "cursor was null before the first sync");
 const after2 = await listAllItems(db);
 ok((after2[0]!.cursor ?? "").length > 0, "cursor persisted after sync");
+
+// --- a login that expires ----------------------------------------------------
+// The sandbox can force this on demand; a real bank cannot. It is the one
+// failure a sync reacts to rather than just reporting: the bank is marked, and
+// left alone until the user reconnects it.
+const linkedItem = (await listAllItems(db))[0]!;
+await plaid.api.sandboxItemResetLogin({ access_token: linkedItem.accessToken! });
+
+const expired = await syncAllItems(plaid);
+eq([expired.itemsTotal, expired.results[0]?.ok], [1, false], "with the login expired, the sync reports that bank as failed");
+ok(
+  /\bITEM_LOGIN_REQUIRED\b/.test(expired.results[0]?.error ?? ""),
+  `and the reason carries Plaid's code for it (${expired.results[0]?.error})`,
+);
+eq((await listAllItems(db))[0]!.status, "login_required", "THE BANK IS MARKED AS NEEDING ITS LOGIN RENEWED");
+
+const skipped = await syncAllItems(plaid);
+eq(skipped.itemsTotal, 0, "AND THE NEXT SYNC LEAVES IT ALONE rather than failing on it again");
+
+// Reconnecting is done in Plaid's form, which no test can drive. What it ends
+// with is this call, and what that must do is return the bank to the syncable
+// set — after which Plaid decides. The sandbox login is still expired, so the
+// next sync marks it again, which is the documented behaviour for a repair
+// that did not take.
+await markItemRepaired(linkedItem.itemId);
+eq((await listAllItems(db))[0]!.status, "active", "marking it repaired returns it to the banks a sync covers");
+const retried = await syncAllItems(plaid);
+eq(retried.itemsTotal, 1, "and the next sync tries it again");
+eq((await listAllItems(db))[0]!.status, "login_required", "a repair that did not really take is marked again");
+const rowsAfterExpiry = await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM transactions`);
+eq(rowsAfterExpiry.rows[0]!.c, after.rows[0]!.c, "none of that touched the transactions already stored");
 
 // persistence across a process-level close/reopen
 await closeDb();
@@ -202,6 +238,26 @@ const { db: db2, closeDb: close2 } = (await import(REOPEN)) as typeof import("..
 const persisted = await db2.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM transactions`);
 eq(persisted.rows[0]!.c, after.rows[0]!.c, "data survives close/reopen");
 await close2();
+
+// --- unlinking, for real -----------------------------------------------------
+// Last, because it destroys the Item everything above depended on. Every other
+// suite hands the unlink a stand-in for Plaid; this is the one place it removes
+// an Item from Plaid's own servers.
+const unlinked = await unlinkBank(plaid, linkedItem.itemId, { revokeAtPlaid: true });
+eq(
+  unlinked.outcome === "unlinked" ? unlinked.revokedAtPlaid : unlinked.outcome,
+  true,
+  "unlinking with removal at Plaid: unlinked, and removed at Plaid",
+);
+const leftBehind = await db.query<{ items: string; transactions: string }>(
+  `SELECT (SELECT COUNT(*) FROM items)::text AS items, (SELECT COUNT(*) FROM transactions)::text AS transactions`);
+eq(leftBehind.rows[0], { items: "0", transactions: "0" }, "the bank and its transactions are gone from the database");
+const stillAtPlaid = await plaid.api.itemGet({ access_token: linkedItem.accessToken! }).then(
+  () => "Plaid still knows the Item",
+  () => "Plaid no longer accepts its token",
+);
+eq(stillAtPlaid, "Plaid no longer accepts its token", "AND THE ITEM IS REALLY GONE AT PLAID");
+await closeDb();
 
 console.log(out.join("\n"));
 console.log(fail === 0 ? `\nAll ${out.filter(l => l.startsWith("  ok") || l.startsWith("  FAIL")).length} checks passed.` : `\n${fail} FAILED.`);
