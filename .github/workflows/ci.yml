@@ -134,7 +134,7 @@ jobs:
     name: bundle (win32-x64)
     needs: guard
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -145,7 +145,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci
-      - run: npm run build:bundle
+
+      # The whole release build, so a packaging break fails the pull request
+      # that causes it and not release day: the extension, the app, and the
+      # Windows installer around them (release.yml runs the same command). Only
+      # the extension is uploaded below; the installer is 150 MB per push and a
+      # reviewer has nothing to do with it that the release's own copy does not
+      # give them.
+      - run: npm run build:installer
 
       # The extension is one bundled program file plus the manifest and the
       # licences. build:bundle already fails if it grew a database engine or

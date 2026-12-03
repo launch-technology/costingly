@@ -148,10 +148,13 @@ Four checks, and **all must pass before merge**:
 `guard` runs first and fails fast, so a version mismatch doesn't cost you a
 40-minute run.
 
-**The `bundle` job uploads a real `.mcpb` as a build artifact.** If your change
-touches the MCP server, the database, or anything a user would feel, download it
-from the run's Artifacts section and install it in Claude Desktop. That is the
-only way to test what people actually receive.
+**The `bundle` job builds the whole release, installer included, and uploads
+the `.mcpb` as a build artifact.** The installer build is what proves packaging
+still works; the extension is what a reviewer can try. If your change touches
+the MCP server, download the `.mcpb` from the run's Artifacts section and
+install it in Claude Desktop. For anything a user of the app would feel, run
+`npm run check:packaged` on a Windows machine: it builds the installer and
+drives the packaged app, as the release does before publishing.
 
 If you opened the PR **from a fork**, `e2e` and `init-flow` will skip — fork pull
 requests cannot read repository secrets, by design. Your run still goes green at
@@ -162,7 +165,10 @@ requests cannot read repository secrets, by design. Your run still goes green at
 Squash-merge. The branch is deleted automatically.
 
 That is the end of your part — releases are cut separately by the maintainer, and
-you do not need to bump any version numbers.
+you do not need to bump any version numbers. A release is a `v*` tag on `main`;
+the Release workflow builds the Windows installer from it, checks the packaged
+app, and publishes the installer with its checksums as a draft on the GitHub
+Releases page.
 
 ## The Plaid sandbox
 

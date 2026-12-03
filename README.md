@@ -700,12 +700,17 @@ so a fresh clone runs everything else green.
 | `npm run build:desktop` | Compile, then bundle the desktop app's window into `dist/apps/desktop/` |
 | `npm run desktop` | Build and open the desktop app |
 | `npm run build:installer` | Build the desktop app's Windows installer, with the extension inside it, into `build/installer/` |
-| `npm run check:packaged` | Package the desktop app as the installer does, and drive the packaged copy |
+| `npm run check:packaged` | Build the installer, then drive the packaged app it was made from |
 
 The desktop app (`src/apps/desktop`) is in development. `npm run desktop`
 launches it from source.
 
 ### Installing the desktop app (Windows)
+
+Download `Costingly-Setup-<version>.exe` from the project's
+[GitHub Releases](https://github.com/launch-technology/costingly/releases)
+page, where each release carries the installer and a `SHA256SUMS` file to
+verify it against. Or build it yourself:
 
 ```sh
 npm run build:installer      # writes build/installer/Costingly-Setup-<version>.exe
@@ -735,8 +740,10 @@ connection once.
 `npm run check:packaged` is the check to run after changing how the app is
 packaged, its dependencies, or the Electron version: the window suites in
 `npm test` run the app from this folder, and an installed copy has neither
-this folder's `node_modules` nor Node on the PATH. It takes a few minutes and
-is not part of `npm test`.
+this folder's `node_modules` nor Node on the PATH. It builds the installer,
+then drives the packaged app that installer was made from; the release
+workflow runs the same two steps before it publishes anything. It takes a few
+minutes and is not part of `npm test`.
 
 `npm link` points the global `costingly` at `dist/`, which does not rebuild
 itself — so after editing source, run `npm run build` before the command
